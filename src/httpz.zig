@@ -373,6 +373,10 @@ pub fn Server(comptime H: type) type {
                 try posix.setsockopt(listener, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1)));
             }
 
+            if (config.address == .dual_stack) {
+                try posix.setsockopt(listener, posix.IPPROTO.IPV6, posix.IPV6.V6ONLY, &std.mem.toBytes(@as(c_int, 0)));
+            }
+
             try posix.setsockopt(listener, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
 
             if (is_unix_socket == false and self._workers.len > 1) {
@@ -976,6 +980,7 @@ test "tests:beforeAll" {
     }
 
     std.testing.refAllDecls(@This());
+    _ = posix;
 }
 
 test "tests:afterAll" {
@@ -3519,3 +3524,108 @@ const TestMiddleware = struct {
         return executor.next();
     }
 };
+
+test "httpz: dual-stack listener serves IPv4 and IPv6 HTTP and WebSocket" {
+    const DualStackHandler = struct {
+        pub const WebsocketHandler = struct {
+            conn: *websocket.Conn,
+
+            pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+                return .{ .conn = conn };
+            }
+
+            pub fn clientMessage(self: *WebsocketHandler, data: []const u8) !void {
+                try self.conn.write(data);
+            }
+        };
+
+        pub fn ping(_: @This(), _: *Request, res: *Response) !void {
+            res.status = 200;
+            res.body = "pong";
+        }
+
+        pub fn ws(_: @This(), req: *Request, res: *Response) !void {
+            if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+                res.status = 400;
+            }
+        }
+    };
+
+    var server = try Server(DualStackHandler).init(t.io, t.allocator, .{
+        .address = .allDualStack(0),
+    }, .{});
+    var router = try server.router(.{});
+    router.get("/ping", DualStackHandler.ping, .{});
+    router.get("/ws", DualStackHandler.ws, .{});
+
+    var listen_err: ?anyerror = null;
+    var ready = std.atomic.Value(bool).init(false);
+    const Runner = struct {
+        fn run(s: *Server(DualStackHandler), err_out: *?anyerror, done: *std.atomic.Value(bool)) void {
+            s.listen() catch |err| {
+                err_out.* = err;
+            };
+            done.store(true, .release);
+        }
+    };
+    const thrd = try std.Thread.spawn(.{}, Runner.run, .{ &server, &listen_err, &ready });
+    while (!ready.load(.acquire)) {
+        server._mut.lockUncancelable(t.io);
+        const listener_ready = server._listener != null;
+        server._mut.unlock(t.io);
+        if (listener_ready) break;
+        try t.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    if (listen_err) |err| {
+        thrd.join();
+        server.deinit();
+        return switch (err) {
+            error.AddressFamilyNotSupported, error.ProtocolNotSupported => error.SkipZigTest,
+            else => err,
+        };
+    }
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    var bound: posix.sockaddr.storage = undefined;
+    var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    try posix.getsockname(server._listener.?, @ptrCast(&bound), &bound_len);
+    const port = std.mem.bigToNative(u16, @as(*const posix.sockaddr.in6, @ptrCast(&bound)).port);
+
+    // HTTP over IPv4 and IPv6
+    const cases = [_]struct { addr: Io.net.IpAddress, host_hdr: []const u8, ws_host: []const u8 }{
+        .{ .addr = Io.net.IpAddress{ .ip4 = .loopback(port) }, .host_hdr = "127.0.0.1", .ws_host = "127.0.0.1" },
+        .{ .addr = Io.net.IpAddress{ .ip6 = .loopback(port) }, .host_hdr = "[::1]", .ws_host = "[::1]" },
+    };
+
+    for (cases) |c| {
+        var req_buf: [128]u8 = undefined;
+        const req_str = try std.fmt.bufPrint(&req_buf, "GET /ping HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\n\r\n", .{ c.host_hdr, port });
+        const stream = try c.addr.connect(t.io, .{ .mode = .stream });
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll(req_str);
+        var resp_buf: [256]u8 = undefined;
+        const resp = testReadAll(stream, &resp_buf);
+        try t.expectEqual(true, std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try t.expectEqual(true, std.mem.endsWith(u8, resp, "pong"));
+
+        var host_buf: [64]u8 = undefined;
+        const host_line = try std.fmt.bufPrint(&host_buf, "Host: {s}:{d}", .{ c.host_hdr, port });
+        var client = try websocket.Client.init(t.io, t.allocator, .{
+            .host = c.ws_host,
+            .port = port,
+            .connect_timeout_ms = 2000,
+        });
+        defer client.deinit();
+        try client.handshake("/ws", .{ .timeout_ms = 2000, .headers = host_line });
+        var payload = "hello-dual-stack".*;
+        try client.write(&payload);
+        const reply = (try client.read()).?;
+        defer client.done(reply);
+        try t.expectString("hello-dual-stack", reply.data);
+    }
+}

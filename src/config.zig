@@ -18,6 +18,7 @@ pub const Config = struct {
 
     pub const Address = union(enum) {
         ip: Io.net.IpAddress,
+        dual_stack: u16,
         unix: []const u8,
 
         pub fn localhost(port: u16) Address {
@@ -26,6 +27,10 @@ pub const Config = struct {
 
         pub fn all(port: u16) Address {
             return .{ .ip = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = port } } };
+        }
+
+        pub fn allDualStack(port: u16) Address {
+            return .{ .dual_stack = port };
         }
 
         pub fn toPosix(address: Address, io: Io) !posix.Address {
@@ -39,6 +44,7 @@ pub const Config = struct {
                     Io.Dir.deleteFileAbsolute(io, path) catch {};
                     return posix.Address.initUnix(path);
                 },
+                .dual_stack => |port| return posix.Address.initIp6(@splat(0), port, 0, 0),
                 .ip => |ip| switch (ip) {
                     .ip4 => |ip4| return posix.Address.initIp4(ip4.bytes, ip4.port),
                     .ip6 => |ip6| return posix.Address.initIp6(ip6.bytes, ip6.port, ip6.flow, ip6.interface.index),
@@ -49,6 +55,7 @@ pub const Config = struct {
         pub fn format(self: Address, w: *Io.Writer) !void {
             switch (self) {
                 .ip => |ip| return ip.format(w),
+                .dual_stack => |port| return (Io.net.IpAddress{ .ip6 = .unspecified(port) }).format(w),
                 .unix => |unix| return w.writeAll(unix),
             }
         }
